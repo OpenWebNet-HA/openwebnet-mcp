@@ -128,7 +128,7 @@ The server primes the LLM with strict frame grammar rules, hardware capabilities
 
 `search_knowledge`, `get_knowledge_record` and `get_knowledge_status` read the
 [OpenWebNet Encyclopedia Machine KB](https://github.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/tree/main/knowledge)
-(release `machine-kb-v0.1.0`), following its consumer guide: manifest first, schema-version check,
+(release `machine-kb-v0.2.0`), following its consumer guide: manifest first, schema-version check,
 SHA-256 verification, stable-ID maps, and every qualification returned with the text.
 
 The KB is located, in order, from `OPENWEBNET_KB_PATH` (the `knowledge` directory or an Encyclopedia checkout),
@@ -137,8 +137,8 @@ the hash-verified download cache, or a sibling `OpenWebNet-Encyclopedia/knowledg
 the tools pick it up on the next call, no restart required:
 
 ```bash
-uvx --from git+https://github.com/OpenWebNet-HA/openwebnet-mcp.git openwebnet-mcp-kb-fetch machine-kb-v0.1.0
-# or, from a clone:  python -m openwebnet_mcp.kb_fetch machine-kb-v0.1.0
+uvx --from git+https://github.com/OpenWebNet-HA/openwebnet-mcp.git openwebnet-mcp-kb-fetch machine-kb-v0.2.0
+# or, from a clone:  python -m openwebnet_mcp.kb_fetch machine-kb-v0.2.0
 ```
 
 Hash mismatches (for example a checkout of a branch newer than the tag) are reported by `get_knowledge_status`

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -154,23 +155,110 @@ def test_get_kb_dir_env(kb_dir, monkeypatch):
     assert get_kb_dir() == kb_dir
 
 
-def test_kb_fetch_verifies_and_writes(kb_dir, tmp_path, monkeypatch):
-    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path / "cache")
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def _kb_raw_files(kb_dir: Path, tag: str) -> dict[str, bytes]:
     manifest = (kb_dir / "manifest.json").read_bytes()
-    files = {"knowledge/manifest.json": manifest}
+    urls = {kb_fetch.RAW_URL.format(tag=tag, path="knowledge/manifest.json"): manifest}
     for art in json.loads(manifest)["artifacts"]:
         if art["kind"] != "schema":
-            files[art["path"]] = (kb_dir.parent / art["path"]).read_bytes()
-    monkeypatch.setattr(kb_fetch, "_download", lambda tag, path: files[path])
+            urls[kb_fetch.RAW_URL.format(tag=tag, path=art["path"])] = (kb_dir.parent / art["path"]).read_bytes()
+    return urls
+
+
+def test_kb_fetch_default_tag():
+    assert kb_fetch.DEFAULT_TAG == "machine-kb-v0.2.0"
+
+
+def test_kb_fetch_verifies_and_writes(kb_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path / "cache")
+    urls = _kb_raw_files(kb_dir, "t1")
+    seen: list[str] = []
+
+    def fake_open(url: str, timeout: int = 0):
+        seen.append(url)
+        return _FakeResponse(urls[url])
+
+    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", fake_open)
     out = kb_fetch.fetch("t1")
     assert (out / "claims" / "claims.jsonl").is_file()
-    assert MachineKB(out).load()  # schema entries are skipped on load
+    assert MachineKB(out, strict=True).load()  # schema entries are skipped on load
+    assert seen and all(u.startswith("https://raw.githubusercontent.com/") for u in seen)
+    assert kb_fetch.main(["t1"]) == 0  # re-fetching an existing tag overwrites cleanly
 
-    files["knowledge/claims/claims.jsonl"] = b"tampered"
+    urls_t2 = _kb_raw_files(kb_dir, "t2")
+    urls_t2[kb_fetch.RAW_URL.format(tag="t2", path="knowledge/claims/claims.jsonl")] = b"tampered"
+    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(urls_t2[url]))
     with pytest.raises(ValueError, match="mismatch"):
         kb_fetch.fetch("t2")
     assert not (tmp_path / "cache" / "machine-kb" / "t2").exists()
     assert kb_fetch.main(["t2"]) == 1
+
+
+def test_kb_fetch_lfs_pointer_fallback_and_mismatch(kb_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path / "cache")
+    claims_path = "knowledge/claims/claims.jsonl"
+    claims_bytes = (kb_dir / "claims" / "claims.jsonl").read_bytes()
+    claims_sha = hashlib.sha256(claims_bytes).hexdigest()
+    lfs_pointer = (
+        "version https://git-lfs.github.com/spec/v1\n"
+        f"oid sha256:{claims_sha}\n"
+        f"size {len(claims_bytes)}\n"
+    ).encode("utf-8")
+
+    # LFS pointer on raw.githubusercontent.com triggers media.githubusercontent.com fallback and verifies.
+    urls = _kb_raw_files(kb_dir, "lfs-ok")
+    raw_claims_url = kb_fetch.RAW_URL.format(tag="lfs-ok", path=claims_path)
+    media_claims_url = kb_fetch.MEDIA_URL.format(tag="lfs-ok", path=claims_path)
+    urls[raw_claims_url] = lfs_pointer
+    urls[media_claims_url] = claims_bytes
+    seen: list[str] = []
+
+    def fake_open(url: str, timeout: int = 0):
+        seen.append(url)
+        return _FakeResponse(urls[url])
+
+    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", fake_open)
+    out = kb_fetch.fetch("lfs-ok")
+    assert (out / "claims" / "claims.jsonl").read_bytes() == claims_bytes
+    assert MachineKB(out, strict=True).load()
+    assert [u for u in seen if u.startswith("https://media.githubusercontent.com/")] == [media_claims_url]
+    assert seen.index(raw_claims_url) < seen.index(media_claims_url)
+
+    # SHA-256 mismatch after LFS fallback fails and writes nothing to the cache.
+    bad_urls = _kb_raw_files(kb_dir, "lfs-bad")
+    bad_urls[kb_fetch.RAW_URL.format(tag="lfs-bad", path=claims_path)] = lfs_pointer
+    bad_urls[kb_fetch.MEDIA_URL.format(tag="lfs-bad", path=claims_path)] = b"corrupted lfs payload"
+    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(bad_urls[url]))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        kb_fetch.fetch("lfs-bad")
+    assert not (tmp_path / "cache" / "machine-kb" / "lfs-bad").exists()
+
+
+def test_parse_lfs_pointer_cases():
+    valid = (
+        "version https://git-lfs.github.com/spec/v1\r\n"
+        f"oid sha256:{'a' * 64}\r\n"
+        "size 42\r\n"
+        "\r\n"
+    ).encode("utf-8")
+    assert kb_fetch._parse_lfs_pointer(valid) == ("a" * 64, 42)
+    assert kb_fetch._parse_lfs_pointer(b"") is None
+    assert kb_fetch._parse_lfs_pointer(b"x" * 2048) is None
+    assert kb_fetch._parse_lfs_pointer(b"\xff\xfe") is None
+    assert kb_fetch._parse_lfs_pointer(b"not a pointer\n") is None
+    assert kb_fetch._parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64) is None
+    assert kb_fetch._parse_lfs_pointer(
+        b"version https://git-lfs.github.com/spec/v1\n"
+        + f"oid sha256:{'a' * 64}\n".encode()
+        + b"size 42\nNotAValidKeyLine\n"
+    ) is None
 
 
 @pytest.mark.asyncio
@@ -316,7 +404,9 @@ def test_kb_fetch_rejects_bad_tag_and_paths(kb_dir, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="invalid tag"):
             kb_fetch.fetch(tag)
     bad = {"artifacts": [{"kind": "claim_records", "path": "knowledge/../../x", "sha256": "0"}]}
-    monkeypatch.setattr(kb_fetch, "_download", lambda tag, path: json.dumps(bad).encode())
+    monkeypatch.setattr(
+        kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(json.dumps(bad).encode())
+    )
     with pytest.raises(ValueError, match="unsafe manifest path"):
         kb_fetch.fetch("t3")
     assert not (tmp_path / "cache" / "machine-kb" / "t3").exists()
@@ -422,10 +512,10 @@ def test_schema_v2_compatibility_and_formatting(kb_dir):
 @pytest.mark.skipif(os.environ.get("OPENWEBNET_LIVE_TESTS") != "1", reason="set OPENWEBNET_LIVE_TESTS=1 to hit GitHub")
 def test_kb_fetch_live_release(tmp_path, monkeypatch):
     monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path)
-    out = kb_fetch.fetch()  # machine-kb-v0.1.0 from raw.githubusercontent.com, every artifact hash-verified
+    out = kb_fetch.fetch()  # machine-kb-v0.2.0 (including Git LFS claims.jsonl), every artifact hash-verified
     kb = MachineKB(out, strict=True)
     assert kb.load() and kb.hashes_verified
-    assert (len(kb.chunks), len(kb.claims)) == (1173, 7449)
+    assert (len(kb.chunks), len(kb.claims)) == (7929, 73915)
     top = kb.search("WHO 1 WHAT 17", kind="claim", limit=2)
     assert "WHAT 17" in kb.claims[top[0]["id"]]["label"]
 
