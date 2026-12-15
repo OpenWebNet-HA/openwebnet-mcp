@@ -12,6 +12,7 @@ are carried through untouched; ranking is lexical and is never evidence strength
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -22,7 +23,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from openwebnet_mcp._paths import get_kb_dir
+from openwebnet_mcp import _paths
+from openwebnet_mcp._paths import get_kb_dir, kb_cache_lock
 
 logger = logging.getLogger("openwebnet_mcp.kb")
 
@@ -59,6 +61,21 @@ def _references(text: str) -> set[tuple[str, str]]:
 
 class KBError(Exception):
     """Raised when the Machine KB cannot be loaded or is not supported."""
+
+
+def check_schema_compatibility(manifest: dict[str, Any]) -> None:
+    """Validate ``manifest['schema_compatibility_version']`` against ``SUPPORTED_SCHEMAS``."""
+    version = str(manifest.get("schema_compatibility_version", ""))
+    try:
+        major, minor = (int(p) for p in version.split(".")[:2])
+    except ValueError as err:
+        raise KBError(f"unreadable schema_compatibility_version {version!r}") from err
+    if (major, minor) not in SUPPORTED_SCHEMAS:
+        supported = ", ".join(f"{maj}.{min_}.x" for maj, min_ in sorted(SUPPORTED_SCHEMAS))
+        raise KBError(
+            f"schema_compatibility_version {version} is not supported "
+            f"(this consumer understands {supported})"
+        )
 
 
 def _tokenize(text: str) -> list[str]:
@@ -132,22 +149,34 @@ class MachineKB:
         self.__dict__.update(fresh.__dict__)
         return ok
 
+    def _cache_lock(self):
+        if self._explicit_dir is not None:
+            cache_root = self._explicit_dir.parent.parent
+            if (cache_root / ".staging").is_dir():
+                return kb_cache_lock(cache_root, exclusive=False)
+            return contextlib.nullcontext()
+        cache_root = _paths.get_cache_dir() / "machine-kb"
+        if cache_root.is_dir():
+            return kb_cache_lock(cache_root, exclusive=False)
+        return contextlib.nullcontext()
+
     def _load(self) -> bool:
-        kb_dir = self._explicit_dir or get_kb_dir()
-        if kb_dir is None:
-            self.load_error = (
-                "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
-                "OpenWebNet-Encyclopedia checkout next to this repository, or run "
-                "'python -m openwebnet_mcp.kb_fetch'."
-            )
-            return False
-        try:
-            self._load_from(kb_dir)
-        except (OSError, ValueError, KBError) as err:
-            self._reset()
-            self.load_error = f"Machine KB at {kb_dir} could not be loaded: {err}"
-            logger.error(self.load_error)
-            return False
+        with self._cache_lock():
+            kb_dir = self._explicit_dir or get_kb_dir()
+            if kb_dir is None:
+                self.load_error = (
+                    "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
+                    "OpenWebNet-Encyclopedia checkout next to this repository, or run "
+                    "'python -m openwebnet_mcp.kb_fetch'."
+                )
+                return False
+            try:
+                self._load_from(kb_dir)
+            except (OSError, ValueError, KBError) as err:
+                self._reset()
+                self.load_error = f"Machine KB at {kb_dir} could not be loaded: {err}"
+                logger.error(self.load_error)
+                return False
         self.loaded = True
         logger.info(
             "Machine KB loaded from %s (%d chunks, %d claims, %d reference records)",
@@ -220,17 +249,7 @@ class MachineKB:
                 self.lifecycle[entry["id"]] = entry
 
     def _check_compatibility(self, manifest: dict[str, Any]) -> None:
-        version = str(manifest.get("schema_compatibility_version", ""))
-        try:
-            major, minor = (int(p) for p in version.split(".")[:2])
-        except ValueError as err:
-            raise KBError(f"unreadable schema_compatibility_version {version!r}") from err
-        if (major, minor) not in SUPPORTED_SCHEMAS:
-            supported = ", ".join(f"{maj}.{min_}.x" for maj, min_ in sorted(SUPPORTED_SCHEMAS))
-            raise KBError(
-                f"schema_compatibility_version {version} is not supported "
-                f"(this consumer understands {supported})"
-            )
+        check_schema_compatibility(manifest)
 
     # ── search index (BM25 over chunks + claims) ─────────────────────
     def _build_index(self) -> None:

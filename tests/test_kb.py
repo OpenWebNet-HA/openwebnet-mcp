@@ -7,11 +7,13 @@ import http.client
 import io
 import json
 import os
+import threading
 import urllib.request
 from pathlib import Path
 
 import pytest
 
+from openwebnet_mcp import kb as kb_mod
 from openwebnet_mcp import kb_fetch, server
 from openwebnet_mcp import _paths as paths_mod
 from openwebnet_mcp._paths import get_kb_dir
@@ -394,6 +396,163 @@ def test_kb_fetch_publication_atomicity_and_repair(kb_dir, tmp_path, monkeypatch
     assert (repaired / "claims" / "claims.jsonl").read_bytes() == updated_claims
     assert MachineKB(repaired, strict=True).load()
 
+    # KeyboardInterrupt before the second rename rolls back to the previous snapshot.
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_v1[url]))
+    calls = 0
+
+    def interrupt_second_rename(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt()
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(kb_fetch.os, "rename", interrupt_second_rename)
+    with pytest.raises(KeyboardInterrupt):
+        kb_fetch.fetch("v1")
+    assert (out / "claims" / "claims.jsonl").read_bytes() == updated_claims
+    assert MachineKB(out, strict=True).load()
+
+    # If both install and rollback renames fail, the backup survives outside TemporaryDirectory.
+    calls = 0
+
+    def fail_install_and_rollback(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls in (2, 3):
+            raise OSError(f"rename failure #{calls}")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(kb_fetch.os, "rename", fail_install_and_rollback)
+    with pytest.raises(OSError, match="rename failure #2"):
+        kb_fetch.fetch("v1")
+    backups = list((cache / "machine-kb" / ".staging").glob("backup-v1-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "knowledge" / "claims" / "claims.jsonl").read_bytes() == updated_claims
+    assert MachineKB(backups[0] / "knowledge", strict=True).load()
+
+
+def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_project_root", lambda: tmp_path / "empty-repo" / "x")
+    monkeypatch.delenv("OPENWEBNET_KB_PATH", raising=False)
+
+    # Install snapshot A.
+    urls_a = _kb_raw_files(kb_dir, "same-tag")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_a[url]))
+    kb_fetch.fetch("same-tag")
+
+    # Prepare snapshot B under the same tag with distinct chunk and claim IDs.
+    chunk_b = json.loads((kb_dir / "retrieval" / "chunks.jsonl").read_text(encoding="utf-8").strip())
+    chunk_b["id"] = "ownkb:chunk:r999999"
+    chunks_b = (json.dumps(chunk_b, sort_keys=True) + "\n").encode("utf-8")
+    claim_b = _rec("claim", "ownkb:claim:c999999", label="Snapshot B", statement="From snapshot B.")
+    claims_b = (json.dumps(claim_b, sort_keys=True) + "\n").encode("utf-8")
+    manifest_b = json.loads((kb_dir / "manifest.json").read_text(encoding="utf-8"))
+    for art in manifest_b["artifacts"]:
+        if art["path"] == "knowledge/retrieval/chunks.jsonl":
+            art["sha256"] = hashlib.sha256(chunks_b).hexdigest()
+        elif art["path"] == "knowledge/claims/claims.jsonl":
+            art["sha256"] = hashlib.sha256(claims_b).hexdigest()
+    urls_b = dict(urls_a)
+    urls_b[kb_fetch.RAW_URL.format(tag="same-tag", path="knowledge/manifest.json")] = json.dumps(manifest_b).encode()
+    urls_b[kb_fetch.RAW_URL.format(tag="same-tag", path="knowledge/retrieval/chunks.jsonl")] = chunks_b
+    urls_b[kb_fetch.RAW_URL.format(tag="same-tag", path="knowledge/claims/claims.jsonl")] = claims_b
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_b[url]))
+
+    # Pause a strict reader right after reading chunks.jsonl, trigger refresh to B in another thread,
+    # wait until refresh has finished staging and entered the publish lock, then resume the reader.
+    chunks_read = threading.Event()
+    refresh_ready_to_publish = threading.Event()
+    resume_reader = threading.Event()
+    real_read_jsonl = kb_mod._read_jsonl
+    real_publish = kb_fetch._publish_directory
+    orig_lock = kb_fetch.kb_cache_lock
+
+    def pausing_read_jsonl(path: Path):
+        rows = real_read_jsonl(path)
+        if path.name == "chunks.jsonl" and not chunks_read.is_set():
+            chunks_read.set()
+            assert resume_reader.wait(timeout=10)
+        return rows
+
+    def tracking_lock(cache_root: Path, *, exclusive: bool):
+        if exclusive:
+            refresh_ready_to_publish.set()
+        return orig_lock(cache_root, exclusive=exclusive)
+
+    publish_finished = threading.Event()
+
+    def tracking_publish(*args, **kwargs):
+        real_publish(*args, **kwargs)
+        publish_finished.set()
+
+    monkeypatch.setattr(kb_mod, "_read_jsonl", pausing_read_jsonl)
+    monkeypatch.setattr(kb_fetch, "kb_cache_lock", tracking_lock)
+    monkeypatch.setattr(kb_fetch, "_publish_directory", tracking_publish)
+
+    reader_kb = MachineKB(strict=True)
+    reader_ok: list[bool] = []
+    reader_thread = threading.Thread(target=lambda: reader_ok.append(reader_kb.load()))
+    reader_thread.start()
+    assert chunks_read.wait(timeout=10)
+
+    refresh_err: list[BaseException] = []
+
+    def run_refresh():
+        try:
+            kb_fetch.fetch("same-tag")
+        except BaseException as err:  # pragma: no cover
+            refresh_err.append(err)
+
+    refresh_thread = threading.Thread(target=run_refresh)
+    refresh_thread.start()
+    assert refresh_ready_to_publish.wait(timeout=10)
+    # Publisher must still be blocked behind the in-flight reader.
+    assert not publish_finished.is_set()
+
+    resume_reader.set()
+    reader_thread.join(timeout=10)
+    refresh_thread.join(timeout=10)
+
+    assert not refresh_err
+    assert reader_ok == [True] and reader_kb.hashes_verified
+    # In-flight reader saw pure snapshot A (never mixed A chunks + B claims).
+    assert "ownkb:chunk:r000001" in reader_kb.chunks
+    assert "ownkb:claim:c000001" in reader_kb.claims
+    assert "ownkb:claim:c999999" not in reader_kb.claims
+
+    # Subsequent reader sees pure snapshot B.
+    monkeypatch.setattr(kb_mod, "_read_jsonl", real_read_jsonl)
+    after_kb = MachineKB(strict=True)
+    assert after_kb.load() and after_kb.hashes_verified
+    assert "ownkb:chunk:r999999" in after_kb.chunks
+    assert "ownkb:claim:c999999" in after_kb.claims
+    assert "ownkb:claim:c000001" not in after_kb.claims
+
+
+def test_kb_fetch_rejects_and_repairs_symlink_escape(kb_dir, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: cache)
+    urls = _kb_raw_files(kb_dir, "sym")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls[url]))
+    out = kb_fetch.fetch("sym")
+    claims = out / "claims" / "claims.jsonl"
+    extras = out.parent / "extras" / "claims.jsonl"
+    extras.parent.mkdir(parents=True, exist_ok=True)
+    extras.write_bytes(claims.read_bytes())
+    claims.unlink()
+    try:
+        claims.symlink_to(extras)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    assert not MachineKB(out, strict=True).load()
+    repaired = kb_fetch.fetch("sym")
+    assert not (repaired / "claims" / "claims.jsonl").is_symlink()
+    assert MachineKB(repaired, strict=True).load()
+
 
 def test_kb_fetch_chunked_streaming_and_incomplete_read(kb_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path / "cache")
@@ -612,6 +771,29 @@ def test_kb_fetch_rejects_bad_tag_and_paths(kb_dir, tmp_path, monkeypatch):
         ),
         (b'{"artifacts": [], "artifacts": []}', "duplicate JSON key"),
         (b'{"artifacts": []}', "missing required artifact kind"),
+        (
+            json.dumps(
+                {
+                    "artifacts": [
+                        {"kind": "claim_records", "path": "knowledge/claims/claims.jsonl", "sha256": "a"},
+                        {"kind": "retrieval_chunks", "path": "knowledge/retrieval/chunks.jsonl", "sha256": "b"},
+                    ]
+                }
+            ).encode(),
+            "unreadable schema_compatibility_version",
+        ),
+        (
+            json.dumps(
+                {
+                    "schema_compatibility_version": "1.2.0",
+                    "artifacts": [
+                        {"kind": "claim_records", "path": "knowledge/claims/claims.jsonl", "sha256": "a"},
+                        {"kind": "retrieval_chunks", "path": "knowledge/retrieval/chunks.jsonl", "sha256": "b"},
+                    ],
+                }
+            ).encode(),
+            "not supported",
+        ),
     ]
     for payload, pattern in bad_manifests:
         monkeypatch.setattr(kb_fetch, "_urlopen", lambda url, p=payload: _FakeResponse(p))

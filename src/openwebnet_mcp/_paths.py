@@ -2,15 +2,106 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import sys
+import threading
 from pathlib import Path
+from typing import Iterator
 
 logger = logging.getLogger("openwebnet_mcp.paths")
 
 _APP_NAME = "openwebnet-mcp"
+
+
+class _RWLock:
+    """In-process reader-writer lock paired with OS file locks for cache access."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+
+    def acquire_read(self) -> None:
+        with self._cond:
+            while self._writer:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_read(self) -> None:
+        with self._cond:
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    def acquire_write(self) -> None:
+        with self._cond:
+            while self._writer or self._readers > 0:
+                self._cond.wait()
+            self._writer = True
+
+    def release_write(self) -> None:
+        with self._cond:
+            self._writer = False
+            self._cond.notify_all()
+
+
+_CACHE_LOCKS_GUARD = threading.Lock()
+_CACHE_LOCKS: dict[Path, _RWLock] = {}
+
+
+def _get_rwlock(lock_path: Path) -> _RWLock:
+    key = lock_path.resolve()
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = _RWLock()
+            _CACHE_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def kb_cache_lock(cache_root: Path, *, exclusive: bool) -> Iterator[None]:
+    """Coordinate Machine KB cache readers (shared) and publishers (exclusive)."""
+    lock_path = cache_root / ".staging" / ".lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    rwlock = _get_rwlock(lock_path)
+    # Windows msvcrt.locking is exclusive only, so serialize in-process threads there too.
+    use_write = exclusive or sys.platform == "win32"
+    if use_write:
+        rwlock.acquire_write()
+    else:
+        rwlock.acquire_read()
+    try:
+        with lock_path.open("a+b") as fh:
+            fh.seek(0)
+            if sys.platform == "win32":  # pragma: no cover - Windows-only branch
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:  # pragma: no cover - POSIX-only branch
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                if sys.platform == "win32":  # pragma: no cover - Windows-only branch
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover - POSIX-only branch
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        if use_write:
+            rwlock.release_write()
+        else:
+            rwlock.release_read()
 
 
 

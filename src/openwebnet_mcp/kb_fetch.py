@@ -11,20 +11,20 @@ metadata and the manifest. Nothing is published unless the whole set verifies.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import http.client
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Iterator
 
-from openwebnet_mcp._paths import get_cache_dir
+from openwebnet_mcp._paths import get_cache_dir, kb_cache_lock
+from openwebnet_mcp.kb import KBError, check_schema_compatibility
 
 DEFAULT_TAG = "machine-kb-v0.2.0"
 RAW_URL = "https://raw.githubusercontent.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/{tag}/{path}"
@@ -183,45 +183,44 @@ def _validate_manifest(manifest: object, target: Path) -> list[tuple[str, str]]:
     if not _REQUIRED_KINDS.issubset(seen_kinds):
         missing = ", ".join(sorted(_REQUIRED_KINDS - seen_kinds))
         raise ValueError(f"manifest missing required artifact kind(s): {missing}; nothing was written")
+    try:
+        check_schema_compatibility(manifest)
+    except KBError as err:
+        raise ValueError(f"{err}; nothing was written") from err
     return entries
 
 
+def _has_symlink_component(root: Path, rel: str) -> bool:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def _matches_existing(target: Path, expected: dict[str, str]) -> bool:
-    if not target.is_dir() or target.is_symlink():
+    if target.is_symlink() or not target.is_dir():
         return False
+    kb_root = (target / "knowledge").resolve()
     for rel, expected_sha in expected.items():
-        out = _safe_target(target, rel)
-        if not out.is_file() or out.is_symlink() or _sha256_file(out) != expected_sha:
+        if _has_symlink_component(target, rel):
+            return False
+        raw_out = target / rel
+        if not raw_out.is_file():
+            return False
+        if not raw_out.resolve().is_relative_to(kb_root):
+            return False
+        if _sha256_file(raw_out) != expected_sha:
             return False
     return True
 
 
-@contextlib.contextmanager
-def _publish_lock(lock_path: Path) -> Iterator[None]:
-    """Serialize cache publication across competing processes."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as fh:
-        fh.seek(0)
-        if sys.platform == "win32":  # pragma: no cover - Windows-only branch
-            import msvcrt
-
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        else:  # pragma: no cover - POSIX-only branch
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fh.seek(0)
-            if sys.platform == "win32":  # pragma: no cover - Windows-only branch
-                import msvcrt
-
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover - POSIX-only branch
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path)
 
 
 def _publish_directory(stage_root: Path, target: Path, backup: Path, expected: dict[str, str]) -> None:
@@ -234,9 +233,13 @@ def _publish_directory(stage_root: Path, target: Path, backup: Path, expected: d
     os.rename(target, backup)
     try:
         os.rename(stage_root, target)
-    except OSError:
-        os.rename(backup, target)
+    except BaseException:
+        try:
+            os.rename(backup, target)
+        except OSError:
+            pass  # Keep backup outside TemporaryDirectory so the previous snapshot remains recoverable.
         raise
+    _remove_path(backup)
 
 
 def fetch(tag: str = DEFAULT_TAG) -> Path:
@@ -265,8 +268,9 @@ def fetch(tag: str = DEFAULT_TAG) -> Path:
                 raise ValueError(f"SHA-256 mismatch for {rel} at {tag}; nothing was written")
             expected[rel] = sha
 
-        with _publish_lock(staging_parent / ".lock"):
-            _publish_directory(stage_root, target, stage / "backup", expected)
+        backup = staging_parent / f"backup-{stage.name}"
+        with kb_cache_lock(cache_root, exclusive=True):
+            _publish_directory(stage_root, target, backup, expected)
     return target / "knowledge"
 
 
