@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -163,6 +165,28 @@ class _FakeResponse(io.BytesIO):
         self.close()
 
 
+class _ChunkCheckedResponse:
+    """Enforces bounded reads and optionally injects a mid-stream failure."""
+
+    def __init__(self, data: bytes, *, fail_after_first: Exception | None = None) -> None:
+        self._buf = io.BytesIO(data)
+        self._fail_after_first = fail_after_first
+        self._reads = 0
+
+    def read(self, size: int = -1) -> bytes:
+        assert size > 0, "unbounded read() is forbidden during streaming download"
+        if self._fail_after_first is not None and self._reads >= 1:
+            raise self._fail_after_first
+        self._reads += 1
+        return self._buf.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self._buf.close()
+
+
 def _kb_raw_files(kb_dir: Path, tag: str) -> dict[str, bytes]:
     manifest = (kb_dir / "manifest.json").read_bytes()
     urls = {kb_fetch.RAW_URL.format(tag=tag, path="knowledge/manifest.json"): manifest}
@@ -170,6 +194,14 @@ def _kb_raw_files(kb_dir: Path, tag: str) -> dict[str, bytes]:
         if art["kind"] != "schema":
             urls[kb_fetch.RAW_URL.format(tag=tag, path=art["path"])] = (kb_dir.parent / art["path"]).read_bytes()
     return urls
+
+
+def _lfs_pointer(oid: str, size: int) -> bytes:
+    return (
+        "version https://git-lfs.github.com/spec/v1\n"
+        f"oid sha256:{oid}\n"
+        f"size {size}\n"
+    ).encode("utf-8")
 
 
 def test_kb_fetch_default_tag():
@@ -181,20 +213,25 @@ def test_kb_fetch_verifies_and_writes(kb_dir, tmp_path, monkeypatch):
     urls = _kb_raw_files(kb_dir, "t1")
     seen: list[str] = []
 
-    def fake_open(url: str, timeout: int = 0):
+    def fake_open(url: str):
         seen.append(url)
         return _FakeResponse(urls[url])
 
-    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(kb_fetch, "_urlopen", fake_open)
     out = kb_fetch.fetch("t1")
     assert (out / "claims" / "claims.jsonl").is_file()
     assert MachineKB(out, strict=True).load()  # schema entries are skipped on load
     assert seen and all(u.startswith("https://raw.githubusercontent.com/") for u in seen)
-    assert kb_fetch.main(["t1"]) == 0  # re-fetching an existing tag overwrites cleanly
+
+    # Identical retry reuses the verified cache in place without calling os.rename.
+    renames: list[tuple] = []
+    monkeypatch.setattr(kb_fetch.os, "rename", lambda src, dst: renames.append((src, dst)))
+    assert kb_fetch.main(["t1"]) == 0
+    assert renames == []
 
     urls_t2 = _kb_raw_files(kb_dir, "t2")
     urls_t2[kb_fetch.RAW_URL.format(tag="t2", path="knowledge/claims/claims.jsonl")] = b"tampered"
-    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(urls_t2[url]))
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_t2[url]))
     with pytest.raises(ValueError, match="mismatch"):
         kb_fetch.fetch("t2")
     assert not (tmp_path / "cache" / "machine-kb" / "t2").exists()
@@ -206,39 +243,68 @@ def test_kb_fetch_lfs_pointer_fallback_and_mismatch(kb_dir, tmp_path, monkeypatc
     claims_path = "knowledge/claims/claims.jsonl"
     claims_bytes = (kb_dir / "claims" / "claims.jsonl").read_bytes()
     claims_sha = hashlib.sha256(claims_bytes).hexdigest()
-    lfs_pointer = (
-        "version https://git-lfs.github.com/spec/v1\n"
-        f"oid sha256:{claims_sha}\n"
-        f"size {len(claims_bytes)}\n"
-    ).encode("utf-8")
+    pointer = _lfs_pointer(claims_sha, len(claims_bytes))
 
     # LFS pointer on raw.githubusercontent.com triggers media.githubusercontent.com fallback and verifies.
     urls = _kb_raw_files(kb_dir, "lfs-ok")
     raw_claims_url = kb_fetch.RAW_URL.format(tag="lfs-ok", path=claims_path)
     media_claims_url = kb_fetch.MEDIA_URL.format(tag="lfs-ok", path=claims_path)
-    urls[raw_claims_url] = lfs_pointer
+    urls[raw_claims_url] = pointer
     urls[media_claims_url] = claims_bytes
     seen: list[str] = []
 
-    def fake_open(url: str, timeout: int = 0):
+    def fake_open(url: str):
         seen.append(url)
         return _FakeResponse(urls[url])
 
-    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(kb_fetch, "_urlopen", fake_open)
     out = kb_fetch.fetch("lfs-ok")
     assert (out / "claims" / "claims.jsonl").read_bytes() == claims_bytes
     assert MachineKB(out, strict=True).load()
     assert [u for u in seen if u.startswith("https://media.githubusercontent.com/")] == [media_claims_url]
     assert seen.index(raw_claims_url) < seen.index(media_claims_url)
 
-    # SHA-256 mismatch after LFS fallback fails and writes nothing to the cache.
-    bad_urls = _kb_raw_files(kb_dir, "lfs-bad")
-    bad_urls[kb_fetch.RAW_URL.format(tag="lfs-bad", path=claims_path)] = lfs_pointer
-    bad_urls[kb_fetch.MEDIA_URL.format(tag="lfs-bad", path=claims_path)] = b"corrupted lfs payload"
-    monkeypatch.setattr(kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(bad_urls[url]))
+    # Wrong pointer OID fails even when media bytes match the manifest.
+    bad_oid_urls = _kb_raw_files(kb_dir, "lfs-bad-oid")
+    bad_oid_urls[kb_fetch.RAW_URL.format(tag="lfs-bad-oid", path=claims_path)] = _lfs_pointer("0" * 64, len(claims_bytes))
+    bad_oid_urls[kb_fetch.MEDIA_URL.format(tag="lfs-bad-oid", path=claims_path)] = claims_bytes
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(bad_oid_urls[url]))
+    with pytest.raises(ValueError, match="Git LFS object mismatch"):
+        kb_fetch.fetch("lfs-bad-oid")
+    assert not (tmp_path / "cache" / "machine-kb" / "lfs-bad-oid").exists()
+
+    # Wrong pointer size fails even when media bytes match both pointer OID and manifest.
+    bad_size_urls = _kb_raw_files(kb_dir, "lfs-bad-size")
+    bad_size_urls[kb_fetch.RAW_URL.format(tag="lfs-bad-size", path=claims_path)] = _lfs_pointer(claims_sha, len(claims_bytes) + 1)
+    bad_size_urls[kb_fetch.MEDIA_URL.format(tag="lfs-bad-size", path=claims_path)] = claims_bytes
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(bad_size_urls[url]))
+    with pytest.raises(ValueError, match="Git LFS object mismatch"):
+        kb_fetch.fetch("lfs-bad-size")
+    assert not (tmp_path / "cache" / "machine-kb" / "lfs-bad-size").exists()
+
+    # Pointer-backed manifest rejects media that disagrees with the pointer.
+    manifest_bytes = (kb_dir / "manifest.json").read_bytes()
+    bad_manifest_urls = _kb_raw_files(kb_dir, "lfs-bad-manifest")
+    bad_manifest_urls[kb_fetch.RAW_URL.format(tag="lfs-bad-manifest", path="knowledge/manifest.json")] = _lfs_pointer(
+        "f" * 64, len(manifest_bytes)
+    )
+    bad_manifest_urls[kb_fetch.MEDIA_URL.format(tag="lfs-bad-manifest", path="knowledge/manifest.json")] = manifest_bytes
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(bad_manifest_urls[url]))
+    with pytest.raises(ValueError, match="Git LFS object mismatch"):
+        kb_fetch.fetch("lfs-bad-manifest")
+    assert not (tmp_path / "cache" / "machine-kb" / "lfs-bad-manifest").exists()
+
+    # Media matching the pointer but disagreeing with the manifest fails the manifest SHA-256 check.
+    other_bytes = b"corrupted lfs payload"
+    bad_manifest_match = _kb_raw_files(kb_dir, "lfs-manifest-mismatch")
+    bad_manifest_match[kb_fetch.RAW_URL.format(tag="lfs-manifest-mismatch", path=claims_path)] = _lfs_pointer(
+        hashlib.sha256(other_bytes).hexdigest(), len(other_bytes)
+    )
+    bad_manifest_match[kb_fetch.MEDIA_URL.format(tag="lfs-manifest-mismatch", path=claims_path)] = other_bytes
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(bad_manifest_match[url]))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        kb_fetch.fetch("lfs-bad")
-    assert not (tmp_path / "cache" / "machine-kb" / "lfs-bad").exists()
+        kb_fetch.fetch("lfs-manifest-mismatch")
+    assert not (tmp_path / "cache" / "machine-kb" / "lfs-manifest-mismatch").exists()
 
 
 def test_parse_lfs_pointer_cases():
@@ -246,6 +312,7 @@ def test_parse_lfs_pointer_cases():
         "version https://git-lfs.github.com/spec/v1\r\n"
         f"oid sha256:{'a' * 64}\r\n"
         "size 42\r\n"
+        "ext-0-foo bar\r\n"
         "\r\n"
     ).encode("utf-8")
     assert kb_fetch._parse_lfs_pointer(valid) == ("a" * 64, 42)
@@ -253,12 +320,125 @@ def test_parse_lfs_pointer_cases():
     assert kb_fetch._parse_lfs_pointer(b"x" * 2048) is None
     assert kb_fetch._parse_lfs_pointer(b"\xff\xfe") is None
     assert kb_fetch._parse_lfs_pointer(b"not a pointer\n") is None
+    assert kb_fetch._parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\nnospace\n") is None
     assert kb_fetch._parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64) is None
-    assert kb_fetch._parse_lfs_pointer(
-        b"version https://git-lfs.github.com/spec/v1\n"
-        + f"oid sha256:{'a' * 64}\n".encode()
-        + b"size 42\nNotAValidKeyLine\n"
-    ) is None
+    # Reject malformed or duplicate reserved fields.
+    base = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 42\n"
+    assert kb_fetch._parse_lfs_pointer((base + f"oid sha256:{'b' * 64}\n").encode()) is None
+    assert kb_fetch._parse_lfs_pointer((base + "oid invalid\n").encode()) is None
+    assert kb_fetch._parse_lfs_pointer((base + "size 99\n").encode()) is None
+    assert kb_fetch._parse_lfs_pointer((base + "size -1\n").encode()) is None
+    assert kb_fetch._parse_lfs_pointer((base + "version https://git-lfs.github.com/spec/v1\n").encode()) is None
+    assert kb_fetch._parse_lfs_pointer((base + "NotAValidKeyLine value\n").encode()) is None
+
+
+def test_kb_fetch_publication_atomicity_and_repair(kb_dir, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_project_root", lambda: tmp_path / "empty-repo" / "x")
+    monkeypatch.delenv("OPENWEBNET_KB_PATH", raising=False)
+
+    # Fresh install rename failure leaves nothing discoverable.
+    urls_v1 = _kb_raw_files(kb_dir, "v1")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_v1[url]))
+    real_rename = os.rename
+
+    def fail_first_rename(src, dst):
+        raise OSError("simulated publish failure")
+
+    monkeypatch.setattr(kb_fetch.os, "rename", fail_first_rename)
+    with pytest.raises(OSError, match="simulated publish failure"):
+        kb_fetch.fetch("v1")
+    assert get_kb_dir() is None
+    assert not (cache / "machine-kb" / "v1").exists()
+
+    # Successful fresh install.
+    monkeypatch.setattr(kb_fetch.os, "rename", real_rename)
+    out = kb_fetch.fetch("v1")
+    original_claims = (out / "claims" / "claims.jsonl").read_bytes()
+    assert get_kb_dir() == out and MachineKB(out, strict=True).load()
+
+    # Build a changed snapshot for the same tag and fail the second rename during swap -> rollback preserves v1.
+    updated_claims = original_claims + b"\n"
+    manifest_v2 = json.loads((kb_dir / "manifest.json").read_text())
+    for art in manifest_v2["artifacts"]:
+        if art["path"] == "knowledge/claims/claims.jsonl":
+            art["sha256"] = hashlib.sha256(updated_claims).hexdigest()
+    urls_v2 = dict(urls_v1)
+    urls_v2[kb_fetch.RAW_URL.format(tag="v1", path="knowledge/manifest.json")] = json.dumps(manifest_v2).encode()
+    urls_v2[kb_fetch.RAW_URL.format(tag="v1", path="knowledge/claims/claims.jsonl")] = updated_claims
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_v2[url]))
+
+    calls = 0
+
+    def fail_second_rename(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated swap failure")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(kb_fetch.os, "rename", fail_second_rename)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        kb_fetch.fetch("v1")
+    assert (out / "claims" / "claims.jsonl").read_bytes() == original_claims
+    assert MachineKB(out, strict=True).load()
+
+    # Repairing a damaged cache where an artifact path is a directory replaces the whole tree cleanly.
+    monkeypatch.setattr(kb_fetch.os, "rename", real_rename)
+    (out / "claims" / "claims.jsonl").unlink()
+    (out / "claims" / "claims.jsonl").mkdir()
+    repaired = kb_fetch.fetch("v1")
+    assert (repaired / "claims" / "claims.jsonl").is_file()
+    assert (repaired / "claims" / "claims.jsonl").read_bytes() == updated_claims
+    assert MachineKB(repaired, strict=True).load()
+
+
+def test_kb_fetch_chunked_streaming_and_incomplete_read(kb_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: tmp_path / "cache")
+    big_claims = (kb_dir / "claims" / "claims.jsonl").read_bytes()
+    pad_claim = json.dumps(_rec("claim", "ownkb:claim:big", statement="x" * 2048), sort_keys=True).encode() + b"\n"
+    while len(big_claims) <= kb_fetch._CHUNK_SIZE + 4:
+        big_claims += pad_claim
+    manifest = json.loads((kb_dir / "manifest.json").read_text())
+    for art in manifest["artifacts"]:
+        if art["path"] == "knowledge/claims/claims.jsonl":
+            art["sha256"] = hashlib.sha256(big_claims).hexdigest()
+    urls = _kb_raw_files(kb_dir, "chunked")
+    urls[kb_fetch.RAW_URL.format(tag="chunked", path="knowledge/manifest.json")] = json.dumps(manifest).encode()
+    urls[kb_fetch.RAW_URL.format(tag="chunked", path="knowledge/claims/claims.jsonl")] = big_claims
+
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _ChunkCheckedResponse(urls[url]))
+    out = kb_fetch.fetch("chunked")
+    assert (out / "claims" / "claims.jsonl").read_bytes() == big_claims
+
+    # Mid-stream IncompleteRead is caught cleanly by main() and leaves no cache entry.
+    claims_url = kb_fetch.RAW_URL.format(tag="incomplete", path="knowledge/claims/claims.jsonl")
+    urls_inc = {u.replace("/chunked/", "/incomplete/"): data for u, data in urls.items()}
+
+    def open_incomplete(url: str):
+        err = http.client.IncompleteRead(b"partial", expected=100) if url == claims_url else None
+        return _ChunkCheckedResponse(urls_inc[url], fail_after_first=err)
+
+    monkeypatch.setattr(kb_fetch, "_urlopen", open_incomplete)
+    assert kb_fetch.main(["incomplete"]) == 1
+    assert not (tmp_path / "cache" / "machine-kb" / "incomplete").exists()
+
+
+def test_kb_fetch_redirect_handler_enforces_trusted_https_hosts():
+    handler = kb_fetch._TrustedRedirectHandler()
+    req = urllib.request.Request(kb_fetch.RAW_URL.format(tag="t", path="knowledge/manifest.json"))
+    allowed = handler.redirect_request(
+        req, None, 302, "Found", {}, kb_fetch.MEDIA_URL.format(tag="t", path="knowledge/claims/claims.jsonl")
+    )
+    assert allowed is not None and allowed.full_url.startswith("https://media.githubusercontent.com/")
+    for bad_url in (
+        "http://raw.githubusercontent.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/t/x",
+        "https://evil.example/payload",
+    ):
+        with pytest.raises(ValueError, match="untrusted URL"):
+            handler.redirect_request(req, None, 302, "Found", {}, bad_url)
 
 
 @pytest.mark.asyncio
@@ -404,12 +584,40 @@ def test_kb_fetch_rejects_bad_tag_and_paths(kb_dir, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="invalid tag"):
             kb_fetch.fetch(tag)
     bad = {"artifacts": [{"kind": "claim_records", "path": "knowledge/../../x", "sha256": "0"}]}
-    monkeypatch.setattr(
-        kb_fetch.urllib.request, "urlopen", lambda url, timeout=0: _FakeResponse(json.dumps(bad).encode())
-    )
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(json.dumps(bad).encode()))
     with pytest.raises(ValueError, match="unsafe manifest path"):
         kb_fetch.fetch("t3")
     assert not (tmp_path / "cache" / "machine-kb" / "t3").exists()
+
+    # Malformed manifests raise ValueError and preserve an existing cache.
+    good_urls = _kb_raw_files(kb_dir, "keep")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(good_urls[url]))
+    kept = kb_fetch.fetch("keep")
+    bad_manifests = [
+        (b'{"artifacts": null}', "malformed manifest"),
+        (b'{"artifacts": [123]}', "malformed manifest artifact entry"),
+        (b'{"artifacts": [{"kind": "claim_records", "path": "knowledge/a.jsonl"}]}', "malformed manifest artifact fields"),
+        (b'{"artifacts": [{"kind": "unknown_kind", "path": "knowledge/a.jsonl", "sha256": "a"}]}', "unsupported manifest artifact kind"),
+        (b'{"artifacts": [{"kind": "claim_records", "path": "knowledge/manifest.json", "sha256": "a"}]}', "reserved manifest path"),
+        (
+            json.dumps(
+                {
+                    "artifacts": [
+                        {"kind": "claim_records", "path": "knowledge/claims/claims.jsonl", "sha256": "a"},
+                        {"kind": "retrieval_chunks", "path": "knowledge/./claims/claims.jsonl", "sha256": "b"},
+                    ]
+                }
+            ).encode(),
+            "duplicate manifest path",
+        ),
+        (b'{"artifacts": [], "artifacts": []}', "duplicate JSON key"),
+        (b'{"artifacts": []}', "missing required artifact kind"),
+    ]
+    for payload, pattern in bad_manifests:
+        monkeypatch.setattr(kb_fetch, "_urlopen", lambda url, p=payload: _FakeResponse(p))
+        with pytest.raises(ValueError, match=pattern):
+            kb_fetch.fetch("keep")
+    assert MachineKB(kept, strict=True).load()
 
 
 @pytest.mark.asyncio
