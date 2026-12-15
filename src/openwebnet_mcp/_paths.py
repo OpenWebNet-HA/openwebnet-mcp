@@ -62,11 +62,21 @@ def _get_rwlock(lock_path: Path) -> _RWLock:
         return lock
 
 
+def managed_cache_root(path: Path) -> Path | None:
+    """Return the managed ``machine-kb`` cache root owning ``path``, or ``None`` for external trees."""
+    tag_dir = path.parent if path.name == "knowledge" else path
+    cache_root = tag_dir.parent
+    if cache_root == tag_dir:
+        return None
+    if cache_root.name == "machine-kb" or (cache_root / ".staging").is_dir():
+        return cache_root
+    return None
+
+
 @contextlib.contextmanager
 def kb_cache_lock(cache_root: Path, *, exclusive: bool) -> Iterator[None]:
     """Coordinate Machine KB cache readers (shared) and publishers (exclusive)."""
     lock_path = cache_root / ".staging" / ".lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     rwlock = _get_rwlock(lock_path)
     # Windows msvcrt.locking is exclusive only, so serialize in-process threads there too.
     use_write = exclusive or sys.platform == "win32"
@@ -75,7 +85,12 @@ def kb_cache_lock(cache_root: Path, *, exclusive: bool) -> Iterator[None]:
     else:
         rwlock.acquire_read()
     try:
-        with lock_path.open("a+b") as fh:
+        if not exclusive and sys.platform != "win32" and lock_path.exists():
+            fh = lock_path.open("rb")
+        else:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = lock_path.open("a+b")
+        with fh:
             fh.seek(0)
             if sys.platform == "win32":  # pragma: no cover - Windows-only branch
                 import msvcrt

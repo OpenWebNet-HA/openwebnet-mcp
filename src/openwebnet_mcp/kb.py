@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from openwebnet_mcp import _paths
-from openwebnet_mcp._paths import get_kb_dir, kb_cache_lock
+from openwebnet_mcp._paths import get_kb_dir, kb_cache_lock, managed_cache_root
 
 logger = logging.getLogger("openwebnet_mcp.kb")
 
@@ -149,34 +149,47 @@ class MachineKB:
         self.__dict__.update(fresh.__dict__)
         return ok
 
-    def _cache_lock(self):
+    def _initial_lock_root(self) -> Path | None:
         if self._explicit_dir is not None:
-            cache_root = self._explicit_dir.parent.parent
-            if (cache_root / ".staging").is_dir():
-                return kb_cache_lock(cache_root, exclusive=False)
-            return contextlib.nullcontext()
-        cache_root = _paths.get_cache_dir() / "machine-kb"
-        if cache_root.is_dir():
-            return kb_cache_lock(cache_root, exclusive=False)
-        return contextlib.nullcontext()
+            root = managed_cache_root(self._explicit_dir)
+            return root if root is not None and root.is_dir() else None
+        env_kb = os.environ.get("OPENWEBNET_KB_PATH")
+        if env_kb:
+            root = managed_cache_root(Path(env_kb))
+            return root if root is not None and root.is_dir() else None
+        default_root = _paths.get_cache_dir() / "machine-kb"
+        return default_root if default_root.is_dir() else None
 
     def _load(self) -> bool:
-        with self._cache_lock():
-            kb_dir = self._explicit_dir or get_kb_dir()
-            if kb_dir is None:
-                self.load_error = (
-                    "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
-                    "OpenWebNet-Encyclopedia checkout next to this repository, or run "
-                    "'python -m openwebnet_mcp.kb_fetch'."
-                )
-                return False
-            try:
-                self._load_from(kb_dir)
-            except (OSError, ValueError, KBError) as err:
-                self._reset()
-                self.load_error = f"Machine KB at {kb_dir} could not be loaded: {err}"
-                logger.error(self.load_error)
-                return False
+        kb_dir: Path | None = self._explicit_dir
+        try:
+            lock_root = self._initial_lock_root()
+            for _ in range(2):
+                lock_cm = kb_cache_lock(lock_root, exclusive=False) if lock_root is not None else contextlib.nullcontext()
+                with lock_cm:
+                    kb_dir = self._explicit_dir or get_kb_dir()
+                    if kb_dir is None:
+                        self.load_error = (
+                            "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
+                            "OpenWebNet-Encyclopedia checkout next to this repository, or run "
+                            "'python -m openwebnet_mcp.kb_fetch'."
+                        )
+                        return False
+                    selected_root = managed_cache_root(kb_dir)
+                    selected_root = selected_root if selected_root is not None and selected_root.is_dir() else None
+                    if selected_root is not None and (
+                        lock_root is None or selected_root.resolve() != lock_root.resolve()
+                    ):
+                        lock_root = selected_root
+                        continue
+                    self._load_from(kb_dir)
+                    break
+        except (OSError, ValueError, KBError) as err:
+            self._reset()
+            location = kb_dir or self._explicit_dir or "cache"
+            self.load_error = f"Machine KB at {location} could not be loaded: {err}"
+            logger.error(self.load_error)
+            return False
         self.loaded = True
         logger.info(
             "Machine KB loaded from %s (%d chunks, %d claims, %d reference records)",

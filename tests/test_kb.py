@@ -413,7 +413,7 @@ def test_kb_fetch_publication_atomicity_and_repair(kb_dir, tmp_path, monkeypatch
     assert (out / "claims" / "claims.jsonl").read_bytes() == updated_claims
     assert MachineKB(out, strict=True).load()
 
-    # If both install and rollback renames fail, the backup survives outside TemporaryDirectory.
+    # If both install and rollback renames fail, the backup survives outside TemporaryDirectory and is named in the error.
     calls = 0
 
     def fail_install_and_rollback(src, dst):
@@ -424,25 +424,43 @@ def test_kb_fetch_publication_atomicity_and_repair(kb_dir, tmp_path, monkeypatch
         return real_rename(src, dst)
 
     monkeypatch.setattr(kb_fetch.os, "rename", fail_install_and_rollback)
-    with pytest.raises(OSError, match="rename failure #2"):
+    with pytest.raises(OSError, match="previous cache retained at"):
         kb_fetch.fetch("v1")
     backups = list((cache / "machine-kb" / ".staging").glob("backup-v1-*"))
     assert len(backups) == 1
     assert (backups[0] / "knowledge" / "claims" / "claims.jsonl").read_bytes() == updated_claims
     assert MachineKB(backups[0] / "knowledge", strict=True).load()
 
+    # Cleanup failure after a successful swap logs a warning and still returns success.
+    monkeypatch.setattr(kb_fetch.os, "rename", real_rename)
+    real_rename(backups[0], cache / "machine-kb" / "v1")
+    monkeypatch.setattr(kb_fetch, "_remove_path", lambda p: (_ for _ in ()).throw(OSError("busy backup")))
+    assert kb_fetch.main(["v1"]) == 0
+    assert (out / "claims" / "claims.jsonl").read_bytes() == original_claims
 
-def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, monkeypatch):
-    cache = tmp_path / "cache"
-    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: cache)
-    monkeypatch.setattr(paths_mod, "get_cache_dir", lambda: cache)
+
+@pytest.mark.parametrize("mode", ["default", "env_tag", "env_knowledge", "explicit_legacy"])
+def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, monkeypatch, mode):
+    writer_cache = tmp_path / "writer-cache"
+    reader_cache = writer_cache if mode == "default" else tmp_path / "reader-cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: writer_cache)
+    monkeypatch.setattr(paths_mod, "get_cache_dir", lambda: reader_cache)
     monkeypatch.setattr(paths_mod, "get_project_root", lambda: tmp_path / "empty-repo" / "x")
     monkeypatch.delenv("OPENWEBNET_KB_PATH", raising=False)
 
-    # Install snapshot A.
+    # Install snapshot A into writer_cache.
     urls_a = _kb_raw_files(kb_dir, "same-tag")
     monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_a[url]))
-    kb_fetch.fetch("same-tag")
+    out_a = kb_fetch.fetch("same-tag")
+    if mode == "explicit_legacy":
+        # Simulate a legacy cache created before .staging existed.
+        import shutil
+
+        shutil.rmtree(writer_cache / "machine-kb" / ".staging")
+    elif mode == "env_tag":
+        monkeypatch.setenv("OPENWEBNET_KB_PATH", str(out_a.parent))
+    elif mode == "env_knowledge":
+        monkeypatch.setenv("OPENWEBNET_KB_PATH", str(out_a))
 
     # Prepare snapshot B under the same tag with distinct chunk and claim IDs.
     chunk_b = json.loads((kb_dir / "retrieval" / "chunks.jsonl").read_text(encoding="utf-8").strip())
@@ -463,13 +481,14 @@ def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, m
     monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls_b[url]))
 
     # Pause a strict reader right after reading chunks.jsonl, trigger refresh to B in another thread,
-    # wait until refresh has finished staging and entered the publish lock, then resume the reader.
+    # synchronize on the writer actually entering acquire_write(), then resume the reader.
     chunks_read = threading.Event()
-    refresh_ready_to_publish = threading.Event()
+    writer_entered_lock = threading.Event()
+    publish_finished = threading.Event()
     resume_reader = threading.Event()
     real_read_jsonl = kb_mod._read_jsonl
     real_publish = kb_fetch._publish_directory
-    orig_lock = kb_fetch.kb_cache_lock
+    real_acquire_write = paths_mod._RWLock.acquire_write
 
     def pausing_read_jsonl(path: Path):
         rows = real_read_jsonl(path)
@@ -478,22 +497,20 @@ def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, m
             assert resume_reader.wait(timeout=10)
         return rows
 
-    def tracking_lock(cache_root: Path, *, exclusive: bool):
-        if exclusive:
-            refresh_ready_to_publish.set()
-        return orig_lock(cache_root, exclusive=exclusive)
-
-    publish_finished = threading.Event()
+    def tracking_acquire_write(self):
+        if chunks_read.is_set():
+            writer_entered_lock.set()
+        return real_acquire_write(self)
 
     def tracking_publish(*args, **kwargs):
         real_publish(*args, **kwargs)
         publish_finished.set()
 
     monkeypatch.setattr(kb_mod, "_read_jsonl", pausing_read_jsonl)
-    monkeypatch.setattr(kb_fetch, "kb_cache_lock", tracking_lock)
+    monkeypatch.setattr(paths_mod._RWLock, "acquire_write", tracking_acquire_write)
     monkeypatch.setattr(kb_fetch, "_publish_directory", tracking_publish)
 
-    reader_kb = MachineKB(strict=True)
+    reader_kb = MachineKB(out_a if mode == "explicit_legacy" else None, strict=True)
     reader_ok: list[bool] = []
     reader_thread = threading.Thread(target=lambda: reader_ok.append(reader_kb.load()))
     reader_thread.start()
@@ -509,9 +526,8 @@ def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, m
 
     refresh_thread = threading.Thread(target=run_refresh)
     refresh_thread.start()
-    assert refresh_ready_to_publish.wait(timeout=10)
-    # Publisher must still be blocked behind the in-flight reader.
-    assert not publish_finished.is_set()
+    assert writer_entered_lock.wait(timeout=10)
+    assert not publish_finished.wait(timeout=0.05)
 
     resume_reader.set()
     reader_thread.join(timeout=10)
@@ -526,11 +542,51 @@ def test_kb_fetch_reader_consistency_during_same_tag_refresh(kb_dir, tmp_path, m
 
     # Subsequent reader sees pure snapshot B.
     monkeypatch.setattr(kb_mod, "_read_jsonl", real_read_jsonl)
-    after_kb = MachineKB(strict=True)
+    after_kb = MachineKB(out_a if mode == "explicit_legacy" else None, strict=True)
     assert after_kb.load() and after_kb.hashes_verified
     assert "ownkb:chunk:r999999" in after_kb.chunks
     assert "ownkb:claim:c999999" in after_kb.claims
     assert "ownkb:claim:c000001" not in after_kb.claims
+
+
+@pytest.mark.asyncio
+async def test_kb_lock_error_handling_and_readonly_lock(kb_dir, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_cache_dir", lambda: cache)
+    monkeypatch.setattr(paths_mod, "get_project_root", lambda: tmp_path / "empty-repo" / "x")
+    monkeypatch.delenv("OPENWEBNET_KB_PATH", raising=False)
+
+    urls = _kb_raw_files(kb_dir, "lock-test")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(urls[url]))
+    kb_fetch.fetch("lock-test")
+
+    # Lock failure is caught inside load(), setting load_error instead of raising.
+    def failing_lock(cache_root: Path, *, exclusive: bool):
+        raise PermissionError("lock denied")
+
+    monkeypatch.setattr(kb_mod, "kb_cache_lock", failing_lock)
+    kb = MachineKB()
+    assert not kb.load() and "lock denied" in (kb.load_error or "")
+    server._kb_cache.clear()
+    assert "error" in json.loads(await server.resource_kb_manifest())
+
+    # An external non-cache checkout succeeds without touching the unwritable default cache lock.
+    monkeypatch.setenv("OPENWEBNET_KB_PATH", str(kb_dir))
+    ext_kb = MachineKB()
+    assert ext_kb.load() and ext_kb.hashes_verified
+
+    # Shared reader opens an existing read-only lock file without needing write permission on POSIX.
+    monkeypatch.delenv("OPENWEBNET_KB_PATH", raising=False)
+    monkeypatch.setattr(kb_mod, "kb_cache_lock", paths_mod.kb_cache_lock)
+    lock_file = cache / "machine-kb" / ".staging" / ".lock"
+    if os.name != "nt":
+        lock_file.chmod(0o444)
+        try:
+            ro_kb = MachineKB(strict=True)
+            assert ro_kb.load() and ro_kb.hashes_verified
+        finally:
+            lock_file.chmod(0o644)
 
 
 def test_kb_fetch_rejects_and_repairs_symlink_escape(kb_dir, tmp_path, monkeypatch):

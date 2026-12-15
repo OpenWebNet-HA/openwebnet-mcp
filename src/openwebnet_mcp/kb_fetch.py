@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ from pathlib import Path
 
 from openwebnet_mcp._paths import get_cache_dir, kb_cache_lock
 from openwebnet_mcp.kb import KBError, check_schema_compatibility
+
+logger = logging.getLogger("openwebnet_mcp.kb_fetch")
 
 DEFAULT_TAG = "machine-kb-v0.2.0"
 RAW_URL = "https://raw.githubusercontent.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/{tag}/{path}"
@@ -233,13 +236,19 @@ def _publish_directory(stage_root: Path, target: Path, backup: Path, expected: d
     os.rename(target, backup)
     try:
         os.rename(stage_root, target)
-    except BaseException:
+    except BaseException as err:
         try:
             os.rename(backup, target)
-        except OSError:
-            pass  # Keep backup outside TemporaryDirectory so the previous snapshot remains recoverable.
+        except OSError as rollback_err:
+            raise OSError(
+                f"publication failed ({err}) and rollback failed ({rollback_err}); "
+                f"previous cache retained at {backup}"
+            ) from err
         raise
-    _remove_path(backup)
+    try:
+        _remove_path(backup)
+    except OSError as cleanup_err:
+        logger.warning("published %s, but failed to remove previous backup at %s: %s", target, backup, cleanup_err)
 
 
 def fetch(tag: str = DEFAULT_TAG) -> Path:
