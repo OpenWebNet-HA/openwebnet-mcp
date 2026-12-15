@@ -128,26 +128,27 @@ The server primes the LLM with strict frame grammar rules, hardware capabilities
 
 `search_knowledge`, `get_knowledge_record` and `get_knowledge_status` read the
 [OpenWebNet Encyclopedia Machine KB](https://github.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/tree/main/knowledge)
-(release `machine-kb-v0.1.0`), following its consumer guide: manifest first, schema-version check,
+(release `machine-kb-v0.2.0`), following its consumer guide: manifest first, schema-version check,
 SHA-256 verification, stable-ID maps, and every qualification returned with the text.
 
 The KB is located, in order, from `OPENWEBNET_KB_PATH` (the `knowledge` directory or an Encyclopedia checkout),
 the hash-verified download cache, or a sibling `OpenWebNet-Encyclopedia/knowledge` checkout (an unverified working tree).
 **The default `uvx` install ships without the corpus.** Fill the cache with a hash-verified release (no checkout needed);
-the tools pick it up on the next call, no restart required:
+if no KB was loaded yet, the tools pick it up on the next call (otherwise call `rescan_documentation` or restart):
 
 ```bash
-uvx --from git+https://github.com/OpenWebNet-HA/openwebnet-mcp.git openwebnet-mcp-kb-fetch machine-kb-v0.1.0
-# or, from a clone:  python -m openwebnet_mcp.kb_fetch machine-kb-v0.1.0
+uvx --from git+https://github.com/OpenWebNet-HA/openwebnet-mcp.git openwebnet-mcp-kb-fetch machine-kb-v0.2.0
+# or, from a clone:  python -m openwebnet_mcp.kb_fetch machine-kb-v0.2.0
 ```
 
 Hash mismatches (for example a checkout of a branch newer than the tag) are reported by `get_knowledge_status`
 and logged; set `OPENWEBNET_KB_STRICT=1` to refuse to load instead. Without a KB the three tools return a clear
 error and the rest of the server is unaffected.
 
-Known 0.1.0 limits, surfaced rather than hidden: 1,120 claim statements are truncated by an upstream rendering
+Historical 0.1.0 limits (fixed in later releases such as `machine-kb-v0.2.0`), surfaced rather than hidden when
+reading older snapshots: 1,120 claim statements were truncated by an upstream rendering
 defect ([Encyclopedia#37](https://github.com/OpenWebNet-HA/OpenWebNet-Encyclopedia/issues/37)) and point to their
-intact source chunk; DALI / WHO 24 is not in the corpus yet. Ranking is lexical (BM25) and is not evidence strength; exact
+intact source chunk; DALI / WHO 24 was not in the 0.1.0 corpus. Ranking is lexical (BM25) and is not evidence strength; exact
 `WHO n` / `WHAT n` / `DIMENSION n` references in a query get a flat bonus so they outrank documents that merely contain the number.
 
 A live test of `kb_fetch` against the real release is opt-in: `OPENWEBNET_LIVE_TESTS=1 pytest -m network`.

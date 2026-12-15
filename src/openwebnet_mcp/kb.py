@@ -12,6 +12,7 @@ are carried through untouched; ranking is lexical and is never evidence strength
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -22,7 +23,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from openwebnet_mcp._paths import get_kb_dir
+from openwebnet_mcp import _paths
+from openwebnet_mcp._paths import get_kb_dir, kb_cache_lock, managed_cache_root
 
 logger = logging.getLogger("openwebnet_mcp.kb")
 
@@ -59,6 +61,21 @@ def _references(text: str) -> set[tuple[str, str]]:
 
 class KBError(Exception):
     """Raised when the Machine KB cannot be loaded or is not supported."""
+
+
+def check_schema_compatibility(manifest: dict[str, Any]) -> None:
+    """Validate ``manifest['schema_compatibility_version']`` against ``SUPPORTED_SCHEMAS``."""
+    version = str(manifest.get("schema_compatibility_version", ""))
+    try:
+        major, minor = (int(p) for p in version.split(".")[:2])
+    except ValueError as err:
+        raise KBError(f"unreadable schema_compatibility_version {version!r}") from err
+    if (major, minor) not in SUPPORTED_SCHEMAS:
+        supported = ", ".join(f"{maj}.{min_}.x" for maj, min_ in sorted(SUPPORTED_SCHEMAS))
+        raise KBError(
+            f"schema_compatibility_version {version} is not supported "
+            f"(this consumer understands {supported})"
+        )
 
 
 def _tokenize(text: str) -> list[str]:
@@ -132,20 +149,47 @@ class MachineKB:
         self.__dict__.update(fresh.__dict__)
         return ok
 
+    def _initial_lock_root(self) -> Path | None:
+        if self._explicit_dir is not None:
+            root = managed_cache_root(self._explicit_dir)
+            return root if root is not None and root.is_dir() else None
+        env_kb = os.environ.get("OPENWEBNET_KB_PATH")
+        if env_kb:
+            root = managed_cache_root(Path(env_kb))
+            return root if root is not None and root.is_dir() else None
+        default_root = _paths.get_cache_dir() / "machine-kb"
+        return default_root if default_root.is_dir() else None
+
     def _load(self) -> bool:
-        kb_dir = self._explicit_dir or get_kb_dir()
-        if kb_dir is None:
-            self.load_error = (
-                "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
-                "OpenWebNet-Encyclopedia checkout next to this repository, or run "
-                "'python -m openwebnet_mcp.kb_fetch'."
-            )
-            return False
+        kb_dir: Path | None = self._explicit_dir
         try:
-            self._load_from(kb_dir)
+            lock_root = self._initial_lock_root()
+            for _ in range(2):
+                lock_cm = kb_cache_lock(lock_root, exclusive=False) if lock_root is not None else contextlib.nullcontext()
+                with lock_cm:
+                    kb_dir = self._explicit_dir or get_kb_dir()
+                    if kb_dir is None:
+                        self.load_error = (
+                            "Machine KB not found. Set OPENWEBNET_KB_PATH to a 'knowledge' directory, place an "
+                            "OpenWebNet-Encyclopedia checkout next to this repository, or run "
+                            "'python -m openwebnet_mcp.kb_fetch'."
+                        )
+                        return False
+                    selected_root = managed_cache_root(kb_dir)
+                    selected_root = selected_root if selected_root is not None and selected_root.is_dir() else None
+                    if selected_root is not None and (
+                        lock_root is None or selected_root.resolve() != lock_root.resolve()
+                    ):
+                        lock_root = selected_root
+                        continue
+                    self._load_from(kb_dir)
+                    break
+            else:
+                raise KBError("Machine KB cache selection changed during lock acquisition; retry load")
         except (OSError, ValueError, KBError) as err:
             self._reset()
-            self.load_error = f"Machine KB at {kb_dir} could not be loaded: {err}"
+            location = kb_dir or self._explicit_dir or "cache"
+            self.load_error = f"Machine KB at {location} could not be loaded: {err}"
             logger.error(self.load_error)
             return False
         self.loaded = True
@@ -220,17 +264,7 @@ class MachineKB:
                 self.lifecycle[entry["id"]] = entry
 
     def _check_compatibility(self, manifest: dict[str, Any]) -> None:
-        version = str(manifest.get("schema_compatibility_version", ""))
-        try:
-            major, minor = (int(p) for p in version.split(".")[:2])
-        except ValueError as err:
-            raise KBError(f"unreadable schema_compatibility_version {version!r}") from err
-        if (major, minor) not in SUPPORTED_SCHEMAS:
-            supported = ", ".join(f"{maj}.{min_}.x" for maj, min_ in sorted(SUPPORTED_SCHEMAS))
-            raise KBError(
-                f"schema_compatibility_version {version} is not supported "
-                f"(this consumer understands {supported})"
-            )
+        check_schema_compatibility(manifest)
 
     # ── search index (BM25 over chunks + claims) ─────────────────────
     def _build_index(self) -> None:
