@@ -588,6 +588,20 @@ async def test_kb_lock_error_handling_and_readonly_lock(kb_dir, tmp_path, monkey
         finally:
             lock_file.chmod(0o644)
 
+    # If cache selection flips across both lock retries, load() fails explicitly rather than serving an empty KB.
+    other_cache = tmp_path / "other-cache"
+    monkeypatch.setattr(kb_fetch, "get_cache_dir", lambda: other_cache)
+    other_urls = _kb_raw_files(kb_dir, "override-tag")
+    monkeypatch.setattr(kb_fetch, "_urlopen", lambda url: _FakeResponse(other_urls[url]))
+    other_kb = kb_fetch.fetch("override-tag")
+    default_kb = cache / "machine-kb" / "lock-test" / "knowledge"
+    monkeypatch.setenv("OPENWEBNET_KB_PATH", str(other_kb))
+    selections = iter([default_kb, other_kb])
+    monkeypatch.setattr(kb_mod, "get_kb_dir", lambda: next(selections))
+    flapping = MachineKB(strict=True)
+    assert not flapping.load() and not flapping.loaded
+    assert "selection changed" in (flapping.load_error or "")
+
 
 def test_kb_fetch_rejects_and_repairs_symlink_escape(kb_dir, tmp_path, monkeypatch):
     cache = tmp_path / "cache"

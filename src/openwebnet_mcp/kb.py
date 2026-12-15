@@ -184,6 +184,8 @@ class MachineKB:
                         continue
                     self._load_from(kb_dir)
                     break
+            else:
+                raise KBError("Machine KB cache selection changed during lock acquisition; retry load")
         except (OSError, ValueError, KBError) as err:
             self._reset()
             location = kb_dir or self._explicit_dir or "cache"
